@@ -75,6 +75,9 @@ bool hao_spawn_host_attr(const void *original, const posix_spawnattr_t *guest, p
 #include <unistd.h>
 
 #define GENERATIONS "/private/var/db/hao-spawn-generations/"
+#ifndef O_CLOFORK
+#define O_CLOFORK 0
+#endif
 #define SAFE_OPEN (O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_CLOFORK | O_NONBLOCK)
 
 static bool protected_node(int fd, bool directory, dev_t device)

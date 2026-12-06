@@ -50,7 +50,9 @@
 #include <mach/semaphore.h>
 #include <mach/mach_time.h>
 #include <libproc.h>
+#include <malloc/malloc.h>
 #include <os/log.h>
+#include <stddef.h>
 #include <mach-o/loader.h>
 
 hao_image *hao_main_image;
@@ -1812,6 +1814,118 @@ __attribute__((noinline)) static bool leaf_callback(hao_cb_frame *f)
     return true;
 }
 
+/* Chromium/Electron's PartitionAlloc overwrites malloc_zone_t function pointers
+ * with raw non-executable arm64 guest functions and re-protects the zone page
+ * read-only, turning every allocation into a hardware SIGSEGV NX fault. On the
+ * first fault targeting a slot in any registered malloc zone, temporarily
+ * unprotect that zone's page(s), replace all raw guest function slots with x86
+ * thunks (hao_thunk_for does not allocate via malloc), and restore protection.
+ * Note: stripped/LLD-linked dylibs such as Electron Framework omit LC_FUNCTION_STARTS
+ * (im->nfstarts == 0), so accept 4-byte-aligned code pointers in those images. */
+static bool is_guest_code_slot(uint64_t g)
+{
+    if (!g || (g & 3)) return false;
+    hao_image *im = hao_image_for_code(g);
+    if (!im) return false;
+    if (im->nfstarts) return hao_is_guest_function(g);
+    for (int s = 0; s < im->nsects; s++) {
+        if ((im->sects[s].flags & S_ATTR_PURE_INSTRUCTIONS) &&
+            g >= im->sects[s].addr && g - im->sects[s].addr < im->sects[s].size)
+            return true;
+    }
+    return true;
+}
+
+static bool heal_malloc_zone(malloc_zone_t *z, uint64_t target)
+{
+    if (!z || ((uintptr_t)z & 7)) return false;
+    _Static_assert(offsetof(malloc_zone_t, version) == 13 * 8, "malloc_zone_t version offset");
+    _Static_assert(offsetof(malloc_zone_t, memalign) == 14 * 8, "malloc_zone_t memalign offset");
+    uint64_t *slots = (uint64_t *)(uintptr_t)z;
+    unsigned v = z->version;
+    uint32_t mask = 0x00000DFCu;   /* slots 2..8 (size..destroy), 10..11 (batch_malloc, batch_free) */
+    size_t span_words = 14;
+    if (v >= 5)  { mask |= 1u << 14; span_words = 15; }      /* memalign */
+    if (v >= 6)  { mask |= 1u << 15; span_words = 16; }      /* free_definite_size */
+    if (v >= 8)  { mask |= 1u << 16; span_words = 17; }      /* pressure_relief */
+    if (v >= 10) { mask |= 1u << 17; span_words = 18; }      /* claimed_address */
+    if (v >= 13) { mask |= 1u << 18; span_words = 19; }      /* try_free_default */
+    if (v >= 15) { mask |= 1u << 19; span_words = 20; }      /* malloc_with_options */
+    if (v >= 16) { mask |= 0x1Fu << 20; span_words = 25; }   /* malloc_type_* */
+
+    bool matched = false;
+    for (uint32_t m = mask; m; m &= m - 1) {
+        int k = __builtin_ctz(m);
+        if (__atomic_load_n(&slots[k], __ATOMIC_RELAXED) == target) { matched = true; break; }
+    }
+    if (!matched) return false;
+
+    uint64_t orig[25] = {0};
+    uint64_t want[25] = {0};
+    bool any_change = false;
+    for (uint32_t m = mask; m; m &= m - 1) {
+        int k = __builtin_ctz(m);
+        uint64_t g = __atomic_load_n(&slots[k], __ATOMIC_RELAXED);
+        if (!is_guest_code_slot(g)) continue;
+        uint64_t th = hao_thunk_for(g);
+        if (th != g) {
+            orig[k] = g;
+            want[k] = th;
+            any_change = true;
+        }
+    }
+    if (!any_change) return false;
+
+    size_t pg = (size_t)getpagesize();
+    uintptr_t start = (uintptr_t)z;
+    uintptr_t lo = start & ~(pg - 1);
+    uintptr_t hi = (start + span_words * sizeof(uint64_t) + pg - 1) & ~(pg - 1);
+    size_t span = hi - lo;
+
+    mach_vm_address_t region = lo;
+    mach_vm_size_t bytes = 0;
+    vm_region_basic_info_data_64_t info;
+    mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+    mach_port_t object = MACH_PORT_NULL;
+    kern_return_t kr = mach_vm_region(mach_task_self(), &region, &bytes, VM_REGION_BASIC_INFO_64,
+                                      (vm_region_info_t)&info, &count, &object);
+    if (object != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), object);
+    if (kr != KERN_SUCCESS || region > lo || region + bytes < hi) return false;
+
+    bool need_unprotect = !(info.protection & VM_PROT_WRITE);
+    int orig_prot = ((info.protection & VM_PROT_READ) ? PROT_READ : 0) |
+                    ((info.protection & VM_PROT_WRITE) ? PROT_WRITE : 0) |
+                    ((info.protection & VM_PROT_EXECUTE) ? PROT_EXEC : 0);
+    if (need_unprotect && mprotect((void *)lo, span, PROT_READ | PROT_WRITE) != 0) return false;
+
+    for (uint32_t m = mask; m; m &= m - 1) {
+        int k = __builtin_ctz(m);
+        if (!want[k]) continue;
+        uint64_t g = orig[k];
+        __atomic_compare_exchange_n(&slots[k], &g, want[k], false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+    }
+
+    if (need_unprotect) mprotect((void *)lo, span, orig_prot);
+    return true;
+}
+
+static void hao_malloc_zones_heal(uint64_t target)
+{
+    static int busy;
+    if (!target || __atomic_exchange_n(&busy, 1, __ATOMIC_ACQ_REL)) return;
+    malloc_zone_t *dz = malloc_default_zone();
+    heal_malloc_zone(dz, target);
+    vm_address_t *zones = NULL;
+    unsigned count = 0;
+    if (malloc_get_all_zones(mach_task_self(), NULL, &zones, &count) == KERN_SUCCESS && zones) {
+        for (unsigned i = 0; i < count; i++) {
+            malloc_zone_t *zi = (malloc_zone_t *)(uintptr_t)zones[i];
+            if (zi && zi != dz) heal_malloc_zone(zi, target);
+        }
+    }
+    __atomic_store_n(&busy, 0, __ATOMIC_RELEASE);
+}
+
 uint64_t hao_callback(hao_cb_frame *f)
 {
     /* f->sig on entry: a signature thunk's hsig* or tagged Swift recipe,
@@ -1842,8 +1956,9 @@ uint64_t hao_callback(hao_cb_frame *f)
     /* a guest witness of a requirement with a Swift call map row (swiftcall.c): a Swift function */
     const struct hao_swiftcall *row = NULL;
     if ((in & 7) == HAO_CB_SWIFTCALL_TAG) { row = (const void *)(uintptr_t)(in & ~7ull); in = HAO_CB_SWIFTCC; }
-    /* arrived by an NX fault: a block whose helper this is gets thunks for next time */
-    if (in == HAO_CB_FAULT) hao_blocks_heal(f->gpr[0], f->target);
+    /* arrived by an NX fault: a block or malloc zone whose helper this is gets thunks for next time */
+    if (in == HAO_CB_FAULT && !hao_blocks_heal(f->gpr[0], f->target))
+        hao_malloc_zones_heal(f->target);
     bool marked = in == HAO_CB_SWIFTCC;
     if (marked) in = 0;
     /* a call without a signature thunk (NX fault, plain thunk) may still
@@ -5027,7 +5142,14 @@ static void register_ready_owner(unsigned count, const struct mach_header **head
     hao_image *im = scope->owner;
     scope->resuming = true;
     void *handle = runtime_dlopen(scope->path, RTLD_LAZY | RTLD_NOLOAD);
-    if (handle && _dyld_get_dlopen_image_header(handle) == header) {
+    typedef const struct mach_header *(*dlopen_hdr_fn)(void *);
+    static dlopen_hdr_fn get_dlopen_hdr = NULL;
+    static bool dlopen_hdr_checked = false;
+    if (!dlopen_hdr_checked) {
+        get_dlopen_hdr = (dlopen_hdr_fn)dlsym(RTLD_DEFAULT, "_dyld_get_dlopen_image_header");
+        dlopen_hdr_checked = true;
+    }
+    if (handle && get_dlopen_hdr && get_dlopen_hdr(handle) == header) {
         scope->pinned = handle;
         im->dep_handle[scope->ordinal - 1] = scope->pinned;
         im->native_ctor_pending = true;

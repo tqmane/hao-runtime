@@ -181,13 +181,13 @@ int hao_image_export_info(hao_image *img, const char *name, uint64_t *addr, int 
     const uint8_t *end = start + img->exports_trie_size, *p = start;
     const char *s = name;
     bool bad = false;
+    unsigned empty_hops = 0;
     for (;;) {
         const uint8_t *q = p;
         uint64_t term = read_uleb(&q, end, &bad);
         if (bad || term > (uint64_t)(end - q)) return HAO_EXPORT_NONE;
         const uint8_t *children = q + term;
-        if (*s == 0) {
-            if (!term) return HAO_EXPORT_NONE;
+        if (*s == 0 && term) {
             uint64_t flags = read_uleb(&q, children, &bad);
             if (bad) return HAO_EXPORT_NONE;
             if (flags & EXPORT_SYMBOL_FLAGS_REEXPORT) {
@@ -214,11 +214,21 @@ int hao_image_export_info(hao_image *img, const char *name, uint64_t *addr, int 
         for (uint8_t k = 0; k < nchild; k++) {
             const char *edge = (const char *)q;
             size_t len = strnlen(edge, (size_t)(end - q));
-            if (len == 0 || len == (size_t)(end - q)) return HAO_EXPORT_NONE;   /* empty or unterminated edge */
+            if (len == (size_t)(end - q)) return HAO_EXPORT_NONE;   /* unterminated edge */
             q += len + 1;
             uint64_t child = read_uleb(&q, end, &bad);
             if (bad || child >= img->exports_trie_size) return HAO_EXPORT_NONE;
-            if (!strncmp(s, edge, len)) { s += len; next = start + child; break; }
+            if (*s == 0) {
+                if (len == 0) {
+                    if (++empty_hops > 4) return HAO_EXPORT_NONE;
+                    next = start + child;
+                    break;
+                }
+            } else if (len > 0 && !strncmp(s, edge, len)) {
+                s += len;
+                next = start + child;
+                break;
+            }
         }
         if (!next) return HAO_EXPORT_NONE;
         p = next;
@@ -917,10 +927,10 @@ static int legacy_stream(hao_image *img, const uint8_t *data, uint32_t size, int
             }
             off += 8 + skip;
         }
-        /* Legacy rebase streams can end at the declared byte bound after
-         * the last action. A state opcode or zero-count action still needs
-         * a terminator; bind and lazy records keep their own DONE rules. */
-        if (mode == LEGACY_REBASE && p == end) done = true;
+        /* Legacy rebase/bind streams can end at the declared byte bound after
+         * the last action when ld64's 8-byte alignment leaves zero padding
+         * bytes. A state opcode or zero-count action still needs a DONE. */
+        if (p == end) done = true;
     }
     if (size && !done) DERR("missing DONE opcode");
     return 0;

@@ -158,6 +158,21 @@ static const char *block_signature(const uint64_t *b)
     return a && in_guest_image(a, 1) ? (const char *)(uintptr_t)a : NULL;
 }
 
+/* Verified block/byref function slots: fall back to pure-instruction sections when
+ * a stripped/LLD-linked guest image omits LC_FUNCTION_STARTS (im->nfstarts == 0). */
+static bool is_guest_block_fn(uint64_t a)
+{
+    if (hao_is_guest_function(a)) return true;
+    if (!a || (a & 3)) return false;
+    hao_image *im = hao_image_for_code(a);
+    if (!im || im->nfstarts) return false;
+    for (int s = 0; s < im->nsects; s++)
+        if ((im->sects[s].flags & S_ATTR_PURE_INSTRUCTIONS) &&
+            a >= im->sects[s].addr && a - im->sects[s].addr < im->sects[s].size)
+            return true;
+    return false;
+}
+
 /* b points at a readable block literal of at least 32 bytes */
 static void prepare_block(uint64_t *b)
 {
@@ -170,7 +185,7 @@ static void prepare_block(uint64_t *b)
     uint64_t inv = b[2];
     uint64_t guest = hao_thunk_target(inv);   /* ordinary plain thunk only */
     if (!guest) guest = inv;
-    if (hao_is_guest_function(guest)) {
+    if (is_guest_block_fn(guest)) {
         const char *sig = block_signature(b);
         /* Keep previously plain nonvoid/unknown entries on their old path.
          * Compiler void encodings start with v; other forms remain generic. */
@@ -184,7 +199,7 @@ static void prepare_block(uint64_t *b)
          * each helper is patched once */
         for (int k = 2; k <= 3; k++) {
             uint64_t h = d[k];
-            if (!hao_is_guest_function(h)) continue;
+            if (!is_guest_block_fn(h)) continue;
             if (patch(&d[k], h, hao_thunk_for(h))) __atomic_fetch_add(&st_helpers, 1, __ATOMIC_RELAXED);
         }
     }
@@ -201,7 +216,7 @@ static void prepare_byref(uint64_t *r)
 {
     for (int k = 2; k <= 3; k++) {
         uint64_t h = r[k + 1];      /* keep at +24, destroy at +32 */
-        if (hao_is_guest_function(h) && patch(&r[k + 1], h, hao_thunk_for(h))) __atomic_fetch_add(&st_byref, 1, __ATOMIC_RELAXED);
+        if (is_guest_block_fn(h) && patch(&r[k + 1], h, hao_thunk_for(h))) __atomic_fetch_add(&st_byref, 1, __ATOMIC_RELAXED);
     }
 }
 
@@ -575,7 +590,7 @@ void hao_blocks_register_image(hao_image *img)
         uint64_t a = (img->sects[s].addr + 7) & ~7ull, end = img->sects[s].addr + img->sects[s].size;
         for (; a + 32 <= end; a += 8) {
             uint64_t *b = (uint64_t *)(uintptr_t)a;
-            if (b[0] != isa || (b[1] >> 32) || !((uint32_t)b[1] & BLOCK_IS_GLOBAL) || !hao_is_guest_function(b[2])) continue;
+            if (b[0] != isa || (b[1] >> 32) || !((uint32_t)b[1] & BLOCK_IS_GLOBAL) || !is_guest_block_fn(b[2])) continue;
             prepare_block(b);
             st_global++;
         }

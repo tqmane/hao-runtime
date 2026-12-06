@@ -1262,6 +1262,78 @@ static const char *cpu_profile_missing(void)
     return NULL;
 }
 
+/* Electron/CEF/Chromium apps emit runtime arm64 JIT code in V8, which hao refuses
+ * to execute across the bridge. Detect Chromium-family app bundles (main app and
+ * helper bundles) and add --js-flags=--jitless unless HAO_ELECTRON_ALLOW_JIT is set. */
+static bool is_chromium_bundle_exe(const char *path)
+{
+    if (!path || !path[0]) return false;
+    const char *slash = strrchr(path, '/');
+    if (!slash || slash == path) return false;
+    size_t dlen = (size_t)(slash - path);
+    static const char *const rels[] = {
+        "/../Frameworks/Electron Framework.framework/Electron Framework",
+        "/../../../Electron Framework.framework/Electron Framework",
+        "/../Frameworks/Chromium Embedded Framework.framework/Chromium Embedded Framework",
+        "/../../../Chromium Embedded Framework.framework/Chromium Embedded Framework",
+        "/../Frameworks/Google Chrome Framework.framework/Google Chrome Framework",
+        "/../../../Google Chrome Framework.framework/Google Chrome Framework",
+        "/../Frameworks/Chromium Framework.framework/Chromium Framework",
+        "/../../../Chromium Framework.framework/Chromium Framework",
+    };
+    char probe[PATH_MAX];
+    for (size_t i = 0; i < sizeof rels / sizeof *rels; i++) {
+        size_t rlen = strlen(rels[i]);
+        if (dlen + rlen >= sizeof probe) continue;
+        memcpy(probe, path, dlen);
+        memcpy(probe + dlen, rels[i], rlen + 1);
+        if (access(probe, F_OK) == 0) return true;
+    }
+    return false;
+}
+
+static void maybe_inject_chromium_jitless(const char *path, int *argcp, char ***argvp)
+{
+    if (getenv("HAO_ELECTRON_ALLOW_JIT") != NULL) return;
+    if (!argcp || !argvp || *argcp <= 0 || !*argvp) return;
+    if (!is_chromium_bundle_exe(path)) return;
+
+    int argc = *argcp;
+    char **argv = *argvp;
+    for (int i = 1; i < argc; i++) {
+        if (!argv[i]) continue;
+        size_t plen = 0;
+        if (strncmp(argv[i], "--js-flags=", 11) == 0) plen = 11;
+        else if (strncmp(argv[i], "-js-flags=", 10) == 0) plen = 10;
+        if (!plen) continue;
+        if (strstr(argv[i] + plen, "--jitless")) return;
+        const char *pfx = (plen == 11) ? "--js-flags=--jitless " : "-js-flags=--jitless ";
+        size_t flen = strlen(pfx) + strlen(argv[i] + plen) + 1;
+        char *merged = malloc(flen);
+        char **na = malloc((size_t)(argc + 1) * sizeof(char *));
+        if (!merged || !na) { free(merged); free(na); return; }
+        snprintf(merged, flen, "%s%s", pfx, argv[i] + plen);
+        for (int j = 0; j < argc; j++) na[j] = (j == i) ? merged : argv[j];
+        na[argc] = NULL;
+        *argvp = na;
+        *_NSGetArgc() = argc;
+        *_NSGetArgv() = na;
+        return;
+    }
+
+    char **na = malloc((size_t)(argc + 2) * sizeof(char *));
+    if (!na) return;
+    for (int j = 0; j < argc; j++) na[j] = argv[j];
+    /* Single-dash form is accepted by Chromium's base::CommandLine (kSwitchPrefixes = {"--", "-"})
+     * while avoiding false trips on packaged apps that reject "--js-flags" in process.argv. */
+    na[argc] = (char *)"-js-flags=--jitless";
+    na[argc + 1] = NULL;
+    *argcp = argc + 1;
+    *argvp = na;
+    *_NSGetArgc() = argc + 1;
+    *_NSGetArgv() = na;
+}
+
 static int run_guest(const char *path, int fd, hao_slice *mapped, const char *mapped_path, int entry, int argc, char **argv, char **envp)
 {
     const char *missing = cpu_profile_missing();
@@ -1269,6 +1341,7 @@ static int run_guest(const char *path, int fd, hao_slice *mapped, const char *ma
         fprintf(stderr, "hao: this CPU lacks %s; hao needs an Intel CPU with AVX (Sandy Bridge or later)\n", missing);
         return 126;
     }
+    maybe_inject_chromium_jitless(mapped_path ? mapped_path : path, &argc, &argv);
     hao_spawn_process_start();
     g_argc = argc; g_argv = argv; g_envp = envp;
     hao_opts_init(NULL);          /* the front end already took the snapshot */

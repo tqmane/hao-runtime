@@ -40,6 +40,7 @@
 #include "hao/gen_stamp.h"
 #include <dlfcn.h>
 #include <mach-o/dyld.h>
+#include <mach-o/loader.h>
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
 #include <stdio.h>
@@ -257,6 +258,21 @@ static bool guest_owned(const hao_thread *t, uint64_t a, uint64_t n)
     return !hao_image_for_addr(a) && in_writable_region(a, n);
 }
 
+/* Typed callback-structure function slots: fall back to pure-instruction sections
+ * when a stripped/LLD-linked guest image omits LC_FUNCTION_STARTS (im->nfstarts == 0). */
+static bool is_guest_cb_fn(uint64_t a)
+{
+    if (hao_is_guest_function(a)) return true;
+    if (!a || (a & 3)) return false;
+    hao_image *im = hao_image_for_code(a);
+    if (!im || im->nfstarts) return false;
+    for (int s = 0; s < im->nsects; s++)
+        if ((im->sects[s].flags & S_ATTR_PURE_INSTRUCTIONS) &&
+            a >= im->sects[s].addr && a - im->sects[s].addr < im->sects[s].size)
+            return true;
+    return false;
+}
+
 static void patch_struct(hao_thread *t, const cb_arg *ca)
 {
     const hao_cpu *c = &t->cpu;
@@ -295,8 +311,8 @@ static void patch_struct(hao_thread *t, const cb_arg *ca)
     for (uint32_t m = slots; m; m &= m - 1) {
         int k = __builtin_ctz(m);
         uint64_t g = __atomic_load_n(&s[k], __ATOMIC_RELAXED);
-        HAO_LOG(2, "%s+%d = %#llx%s\n", l->name, 8 * k, (unsigned long long)g, hao_is_guest_function(g) ? " (guest)" : "");
-        if (!hao_is_guest_function(g)) continue;
+        HAO_LOG(2, "%s+%d = %#llx%s\n", l->name, 8 * k, (unsigned long long)g, is_guest_cb_fn(g) ? " (guest)" : "");
+        if (!is_guest_cb_fn(g)) continue;
         uint64_t e = hao_thunk_for(g);
         if (e != g && __atomic_compare_exchange_n(&s[k], &g, e, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
             __atomic_fetch_add(&st_patched, 1, __ATOMIC_RELAXED);
@@ -314,7 +330,7 @@ static void trap_cbstruct(hao_thread *t, uint64_t idx)
         /* Upgrade raw guest code or its ordinary thunk only. Preserve an
          * already typed entry or explicit Swift adapter. */
         uint64_t g = hao_thunk_target(a);
-        if (!g && hao_is_guest_function(a)) g = a;
+        if (!g && is_guest_cb_fn(a)) g = a;
         if (g) t->cpu.x[x] = api->callback_sig[0] == 'v' ? hao_guest_entry_for_void_sig(g, api->callback_sig)
                                                          : hao_guest_entry_for_sig(g, api->callback_sig);
     }
